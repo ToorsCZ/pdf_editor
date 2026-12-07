@@ -8,12 +8,15 @@ Two ways to consume it:
 
 Both builds are independent; changing one doesn't affect the other.
 
+Used by **OrderDesk** and **Paperless mobile**; listed under *Knihovny* in the
+app overview ([toors-it-tools](https://github.com/ToorsCZ/toors-it-tools), page `/aplikace`).
+
 ## 1. Use as a library
 
 Install directly from GitHub (no npm registry publish needed):
 
 ```bash
-npm install github:bourama1/pdf_editor
+npm install github:ToorsCZ/pdf_editor
 ```
 
 `react` and `react-dom` (^18.3 or ^19) are peer dependencies — install them in the
