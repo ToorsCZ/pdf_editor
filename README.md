@@ -69,7 +69,7 @@ Or use the **"build: lib"** task in `.vscode/tasks.json`.
 - **"build: html"** task (or `npm run build` in `frontend/`) → produces
   `frontend/dist/index.html`, a single file with everything inlined.
 - **"deploy: to consumers"** task copies that file into the sibling
-  `paperless` and `orderdesk` projects (**"build + deploy"** does both).
+  `paperless_mobile` (assets/editor) and `orderdesk` (static/editor.html) projects (**"build + deploy"** does both).
 
 ### Inline mode (how hosts pass the PDF in and get it back)
 

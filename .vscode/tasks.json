@@ -28,7 +28,7 @@
         {
             "label": "deploy: to consumers",
             "type": "shell",
-            "command": "Copy-Item frontend/dist/index.html ../paperless/paperless_mobile/assets/editor/index.html; Copy-Item frontend/dist/index.html ../paperless/paperless_mobile/public/editor/index.html; Copy-Item frontend/dist/index.html ../orderdesk/static/editor.html",
+            "command": "Copy-Item frontend/dist/index.html ../paperless/paperless_mobile/assets/editor/index.html; Copy-Item frontend/dist/index.html ../orderdesk/static/editor.html",
             "options": {
                 "cwd": "${workspaceFolder}",
                 "shell": { "executable": "powershell.exe", "args": ["-NoProfile", "-Command"] }
