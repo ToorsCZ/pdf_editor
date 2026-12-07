@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from "react";
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
 import { PDFDocument, rgb } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import * as pdfjsLib from "pdfjs-dist";
@@ -89,6 +89,14 @@ interface Point {
 }
 
 type ToolType = "pen" | "highlighter" | "text" | "eraser" | null;
+// Undo log entry: which stack(s) one user action changed ("at" = clear all, both at once)
+type Op = "a" | "t" | "at";
+
+const toPathD = (pts: Point[]) => pts.map((p, i) => `${i ? "L" : "M"}${p.x},${p.y}`).join(" ");
+
+// Colors always come from presets or <input type="color">, so they are #rrggbb
+const hexToRgb = (hex: string) =>
+    rgb(parseInt(hex.slice(1, 3), 16) / 255, parseInt(hex.slice(3, 5), 16) / 255, parseInt(hex.slice(5, 7), 16) / 255);
 
 // Distance from point (px,py) to segment (ax,ay)-(bx,by)
 function distToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number) {
@@ -98,19 +106,18 @@ function distToSegment(px: number, py: number, ax: number, ay: number, bx: numbe
     const t = len2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0;
     return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
 }
-type PageSizing = { mode: "fit"; targetWidth: number };
 type HandlePos = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
 
 interface DragState {
-    kind: "move" | "resize";
     id: string;
-    handle?: HandlePos;
+    handle?: HandlePos; // none = move
     startMouseX: number;
     startMouseY: number;
     origX: number;
     origY: number;
     origW: number;
     origH: number;
+    k: number; // box units (PDF points) per on-screen page pixel
 }
 
 // ─── constants ────────────────────────────────────────────────────────────────
@@ -139,7 +146,7 @@ function uid() {
 interface PageProps {
     pageNum: number;
     pdfDocument: pdfjsLib.PDFDocumentProxy;
-    sizing: PageSizing;
+    targetWidth: number;
     isDrawMode: boolean;
     isTextMode: boolean;
     annotations: AnnotationPayload[];
@@ -154,8 +161,7 @@ interface PageProps {
     editingId: string | null;
     onDimensionsUpdate: (p: number, w: number, h: number, nw: number, nh: number) => void;
     // text box callbacks
-    onBoxPointerDown: (e: React.PointerEvent<HTMLDivElement>, id: string) => void;
-    onHandlePointerDown: (e: React.PointerEvent<HTMLDivElement>, id: string, handle: HandlePos) => void;
+    onDragStart: (e: React.PointerEvent<HTMLDivElement>, id: string, handle?: HandlePos) => void;
     onBoxClick: (e: React.MouseEvent, id: string) => void;
     onTextChange: (id: string, text: string, needed?: { w: number; h: number }) => void;
     onBoxDelete: (id: string) => void;
@@ -168,7 +174,7 @@ interface PageProps {
 function PdfPage({
     pageNum,
     pdfDocument,
-    sizing,
+    targetWidth,
     isDrawMode,
     isTextMode,
     annotations,
@@ -182,8 +188,7 @@ function PdfPage({
     selectedId,
     editingId,
     onDimensionsUpdate,
-    onBoxPointerDown,
-    onHandlePointerDown,
+    onDragStart,
     onBoxClick,
     onTextChange,
     onBoxDelete,
@@ -194,17 +199,14 @@ function PdfPage({
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const [dim, setDim] = useState({ width: 600, height: 800 });
 
-    const sizingKey = `fit:${Math.round(sizing.targetWidth)}`;
-
     useEffect(() => {
         let alive = true;
         (async () => {
             try {
                 const page = await pdfDocument.getPage(pageNum);
-                void page.rotate;
                 const base = page.getViewport({ scale: 1 });
-                const dpr = window.devicePixelRatio || 1
-                const logicalScale = Math.min(3, Math.max(0.2, sizing.targetWidth / base.width));
+                const dpr = window.devicePixelRatio || 1;
+                const logicalScale = Math.min(3, Math.max(0.2, targetWidth / base.width));
                 const vp = page.getViewport({ scale: logicalScale * dpr });
                 if (!alive) return;
                 const logicalWidth = vp.width / dpr;
@@ -217,8 +219,7 @@ function PdfPage({
                     canvas.height = vp.height;
                     canvas.style.width = Math.round(logicalWidth) + "px";
                     canvas.style.height = Math.round(logicalHeight) + "px";
-                    const ctx = canvas.getContext("2d");
-                    if (ctx) await page.render({ canvasContext: ctx, viewport: vp }).promise;
+                    await page.render({ canvas, viewport: vp }).promise;
                 }
             } catch (err) {
                 console.error(`Page ${pageNum}:`, err);
@@ -227,7 +228,7 @@ function PdfPage({
         return () => {
             alive = false;
         };
-    }, [pdfDocument, pageNum, sizingKey]);
+    }, [pdfDocument, pageNum, targetWidth]);
 
     const pageTBs = textBoxes.filter((tb) => tb.page === pageNum);
 
@@ -323,7 +324,7 @@ function PdfPage({
                         onPointerDown={(e) => {
                             if (!isTextMode) return;
                             e.stopPropagation();
-                            onBoxPointerDown(e, tb.id);
+                            onDragStart(e, tb.id);
                         }}
                         onClick={(e) => {
                             if (!isTextMode) return;
@@ -336,7 +337,7 @@ function PdfPage({
                                 className="tb-bar"
                                 onPointerDown={(e) => {
                                     e.stopPropagation();
-                                    onBoxPointerDown(e, tb.id);
+                                    onDragStart(e, tb.id);
                                 }}>
                                 <span className="tb-grip">⠿</span>
                                 <button
@@ -366,7 +367,7 @@ function PdfPage({
                                     }}
                                     onPointerDown={(e) => {
                                         e.stopPropagation();
-                                        onHandlePointerDown(e, tb.id, pos);
+                                        onDragStart(e, tb.id, pos);
                                     }}
                                 />
                             ))}
@@ -422,11 +423,11 @@ function PdfPage({
 // ─── PdfEditor ────────────────────────────────────────────────────────────────
 
 export default function PdfEditor() {
-    const [pdfBytes, setPdfBytes] = useState<ArrayBuffer | null>(null);
+    const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
     const [pdfDocument, setPdfDocument] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
     const [fileName, setFileName] = useState(t("filename.default"));
-    const [documentId, setDocumentId] = useState<string | null>(null);
-    const [returnUrl, setReturnUrl] = useState<string | null>(null);
+    // Inline mode = a host app injected the PDF and takes it back via postMessage
+    const [inline, setInline] = useState(false);
     const [numPages, setNumPages] = useState(0);
 
     const [tool, setTool] = useState<ToolType>(null);
@@ -440,21 +441,23 @@ export default function PdfEditor() {
     const [hIdx, setHIdx] = useState(0);
     const annotations = history[hIdx];
 
-    // TextBox undo stack
+    // TextBox undo stack. Boxes are stored in PDF points (pageWidth/pageHeight = native page size)
     const [tbHistory, setTbHistory] = useState<TextBox[][]>([[]]);
     const [tbIdx, setTbIdx] = useState(0);
-
-    // One chronological log ("a" = annotation change, "t" = text box change) so undo/redo
-    // step back through edits in the order they happened, across both stacks.
-    const [ops, setOps] = useState<{ log: ("a" | "t")[]; idx: number }>({ log: [], idx: 0 });
     const textBoxes = tbHistory[tbIdx];
+    const committedTbRef = useRef(textBoxes);
+    committedTbRef.current = textBoxes;
+
+    // One chronological log so undo/redo step back through edits in the order they happened, across both stacks.
+    const [ops, setOps] = useState<{ log: Op[]; idx: number }>({ log: [], idx: 0 });
+    const pushOp = useCallback((op: Op) => setOps((o) => ({ log: [...o.log.slice(0, o.idx), op], idx: o.idx + 1 })), []);
 
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [editingId, setEditingId] = useState<string | null>(null);
 
     // Active drag (move or resize)
     const dragRef = useRef<DragState | null>(null);
-    // We keep a "live" copy of boxes during drag in a ref so mousemove doesn't cause re-renders per frame
+    // "Live" boxes: edits while typing/dragging land here and are committed to history once finished
     const liveTbRef = useRef<TextBox[]>([]);
     const [, forceRender] = useState(0);
 
@@ -481,6 +484,7 @@ export default function PdfEditor() {
 
     const [isTouchDevice, setIsTouchDevice] = useState(false);
     const viewportRef = useRef<HTMLDivElement>(null);
+    const pagesWrapRef = useRef<HTMLDivElement>(null);
     const [containerWidth, setContainerWidth] = useState(0);
     const [zoomFactor, setZoomFactor] = useState(1); // 1 = fit to width
     const zoomFactorRef = useRef(1);
@@ -488,13 +492,11 @@ export default function PdfEditor() {
         Record<number, { width: number; height: number; nativeWidth: number; nativeHeight: number }>
     >({});
 
-    useEffect(() => { zoomFactorRef.current = zoomFactor; }, [zoomFactor]);
-
     const isDrawMode = tool === "pen" || tool === "highlighter";
     const isTextMode = tool === "text";
     const isEraser = tool === "eraser";
     const erasingRef = useRef(false);
-    const canUndo = ops.idx > 0;
+    const canUndo = ops.idx > 0 || editingId !== null;
     const canRedo = ops.idx < ops.log.length;
 
     // Keep liveTbRef in sync with committed textBoxes
@@ -521,90 +523,22 @@ export default function PdfEditor() {
         return () => mq.removeEventListener("change", upd);
     }, []);
 
-    // Always render at fit scale — zoom is done via CSS transform only
-    const sizing: PageSizing = useMemo(
-        () => ({ mode: "fit", targetWidth: Math.max(240, containerWidth) }),
-        [containerWidth],
-    );
-
-    const getEffectiveZoom = useCallback(() => {
+    // ── zoom ──────────────────────────────────────────────────────────
+    // Pages always render at fit-to-width; zoom is a CSS transform on top of that
+    const targetWidth = Math.round(Math.max(240, containerWidth));
+    const fitScale = () => {
         const f = pageDimRef.current[1];
-        const fitScale = f?.nativeWidth ? f.width / f.nativeWidth : 1;
-        return zoomFactorRef.current * fitScale;
-    }, []);
+        return f?.nativeWidth ? f.width / f.nativeWidth : 1;
+    };
+    const getEffectiveZoom = () => zoomFactorRef.current * fitScale();
 
-    const applyZoom = useCallback((z: number) => {
+    const applyZoom = (z: number) => {
         const clamped = Math.min(6, Math.max(0.2, z));
         zoomFactorRef.current = clamped;
         setZoomFactor(clamped);
-        if (pagesWrapRef.current) {
-            pagesWrapRef.current.style.transform = `scale(${clamped})`;
-        }
-    }, []);
-
-    const zoomIn = useCallback(() => {
-        const currentEffective = getEffectiveZoom();
-        const newEffective = Math.min(4, currentEffective + 0.15);
-        const f = pageDimRef.current[1];
-        const fitScale = f?.nativeWidth ? f.width / f.nativeWidth : 1;
-        applyZoom(newEffective / fitScale);
-    }, [getEffectiveZoom, applyZoom]);
-
-    const zoomOut = useCallback(() => {
-        const currentEffective = getEffectiveZoom();
-        const newEffective = Math.max(0.2, currentEffective - 0.15);
-        const f = pageDimRef.current[1];
-        const fitScale = f?.nativeWidth ? f.width / f.nativeWidth : 1;
-        applyZoom(newEffective / fitScale);
-    }, [getEffectiveZoom, applyZoom]);
-
-    const toggleFit = useCallback(() => {
-        if (zoomFactorRef.current === 1) {
-            const f = pageDimRef.current[1];
-            const fitScale = f?.nativeWidth ? f.width / f.nativeWidth : 1;
-            applyZoom(1 / fitScale);
-        } else {
-            applyZoom(1);
-        }
-    }, [applyZoom]);
-
-    // ── pinch zoom (mobile) ────────────────────────────────────────────
-    const pagesWrapRef = useRef<HTMLDivElement>(null);
-    const pinchRef = useRef<{ startDist: number; startZoom: number } | null>(null);
-
-    const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-        if (e.touches.length === 2) {
-            e.preventDefault();
-            const dist = Math.hypot(
-                e.touches[0].clientX - e.touches[1].clientX,
-                e.touches[0].clientY - e.touches[1].clientY,
-            );
-            pinchRef.current = { startDist: dist, startZoom: zoomFactorRef.current };
-            if (pagesWrapRef.current) {
-                pagesWrapRef.current.style.transformOrigin = "0 0";
-            }
-        }
-    }, []);
-
-    const handleTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
-        if (e.touches.length !== 2 || !pinchRef.current) {
-            if (e.touches.length !== 2) pinchRef.current = null;
-            return;
-        }
-        e.preventDefault();
-        const dist = Math.hypot(
-            e.touches[0].clientX - e.touches[1].clientX,
-            e.touches[0].clientY - e.touches[1].clientY,
-        );
-        const ratio = dist / pinchRef.current.startDist;
-        const newZoom = Math.min(6, Math.max(0.2, pinchRef.current.startZoom * ratio));
-        if (pagesWrapRef.current) {
-            pagesWrapRef.current.style.transform = `scale(${newZoom})`;
-        }
-        pendingZoomRef.current = newZoom;
-    }, []);
-
-    const pendingZoomRef = useRef<number | null>(null);
+    };
+    const zoomBy = (delta: number) => applyZoom((getEffectiveZoom() + delta) / fitScale());
+    const toggleFit = () => applyZoom(zoomFactorRef.current === 1 ? 1 / fitScale() : 1);
 
     // Sync CSS transform whenever pagesWrapRef is mounted or zoomFactor changes
     useEffect(() => {
@@ -614,7 +548,28 @@ export default function PdfEditor() {
         }
     }, [zoomFactor]);
 
-    const handleTouchEnd = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    // ── pinch zoom (mobile) ────────────────────────────────────────────
+    const pinchRef = useRef<{ startDist: number; startZoom: number } | null>(null);
+    const pendingZoomRef = useRef<number | null>(null);
+    const touchDist = (e: React.TouchEvent) =>
+        Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+
+    const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+        if (e.touches.length === 2) pinchRef.current = { startDist: touchDist(e), startZoom: zoomFactorRef.current };
+    };
+
+    const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+        if (e.touches.length !== 2 || !pinchRef.current) {
+            if (e.touches.length !== 2) pinchRef.current = null;
+            return;
+        }
+        const ratio = touchDist(e) / pinchRef.current.startDist;
+        const newZoom = Math.min(6, Math.max(0.2, pinchRef.current.startZoom * ratio));
+        if (pagesWrapRef.current) pagesWrapRef.current.style.transform = `scale(${newZoom})`;
+        pendingZoomRef.current = newZoom;
+    };
+
+    const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
         if (e.touches.length === 0) {
             pinchRef.current = null;
             if (pendingZoomRef.current !== null) {
@@ -622,42 +577,41 @@ export default function PdfEditor() {
                 pendingZoomRef.current = null;
             }
         }
-    }, [applyZoom]);
+    };
 
     // ── initial load ──────────────────────────────────────────────────
     useEffect(() => {
         const win = window as any;
-        const tryInline = () => {
-            const inlineData = win.__INLINE_PDF_DATA__ as string | undefined;
-            if (!inlineData) return false;
-            setFileName(win.__INLINE_FILE_NAME__ || t("filename.default"));
-            setReturnUrl("app");
+        const loadPdf = (bytesPromise: Promise<Uint8Array>, name: string) => {
+            setFileName(name);
             setStatusMessage(t("status.loading"));
-            try {
-                const binaryStr = atob(inlineData);
-                const bytes = new Uint8Array(binaryStr.length);
-                for (let i = 0; i < binaryStr.length; i++) {
-                    bytes[i] = binaryStr.charCodeAt(i);
-                }
-                setPdfBytes(bytes.buffer);
-                pdfjsLib
-                    .getDocument({ data: bytes.slice(0) })
-                    .promise.then((pdf) => {
-                        setPdfDocument(pdf);
-                        setNumPages(pdf.numPages);
-                        setHistory([[]]);
-                        setHIdx(0);
-                        setTbHistory([[]]);
-                        setTbIdx(0);
-                        setOps({ log: [], idx: 0 });
-                        setZoomFactor(1);
-                        zoomFactorRef.current = 1;
-                        setStatusMessage(t("status.loaded"));
-                    })
-                    .catch(() => setStatusMessage(t("status.loadFailed")));
-            } catch {
-                setStatusMessage(t("status.loadDataFailed"));
-            }
+            bytesPromise
+                .then(async (bytes) => {
+                    // pdf.js transfers (detaches) the buffer it gets, so hand it a copy
+                    const pdf = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+                    setPdfBytes(bytes);
+                    setPdfDocument(pdf);
+                    setNumPages(pdf.numPages);
+                    setHistory([[]]);
+                    setHIdx(0);
+                    setTbHistory([[]]);
+                    setTbIdx(0);
+                    setOps({ log: [], idx: 0 });
+                    zoomFactorRef.current = 1;
+                    setZoomFactor(1);
+                    setStatusMessage(t("status.loaded"));
+                })
+                .catch(() => setStatusMessage(t("status.loadFailed")));
+        };
+
+        const tryInline = () => {
+            const data = win.__INLINE_PDF_DATA__ as string | undefined;
+            if (!data) return false;
+            setInline(true);
+            loadPdf(
+                Promise.resolve().then(() => Uint8Array.from(atob(data), (c) => c.charCodeAt(0))),
+                win.__INLINE_FILE_NAME__ || t("filename.default"),
+            );
             return true;
         };
 
@@ -674,77 +628,23 @@ export default function PdfEditor() {
             configurable: true,
         });
 
-        const params = new URLSearchParams(window.location.search);
-        const pdfUrl = params.get("pdfUrl");
-        const id = params.get("id");
-        const sessionId = params.get("session");
-        if (id) setDocumentId(id);
-
-        if (sessionId) {
-            setDocumentId(sessionId);
-            setStatusMessage(t("status.loading"));
-            fetch(`/sessions/${sessionId}/info`)
-                .then((r) => {
-                    if (!r.ok) throw new Error();
-                    return r.json();
-                })
-                .then((info) => {
-                    setReturnUrl(info.returnUrl);
-                    setFileName(info.fileName);
-                    return fetch(`/sessions/${sessionId}/pdf`);
-                })
+        const pdfUrl = new URLSearchParams(window.location.search).get("pdfUrl");
+        if (!pdfUrl) return;
+        loadPdf(
+            fetch(pdfUrl)
                 .then((r) => {
                     if (!r.ok) throw new Error();
                     return r.arrayBuffer();
                 })
-                .then(async (buf) => {
-                    setPdfBytes(buf);
-                    const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf.slice(0)) }).promise;
-                    setPdfDocument(pdf);
-                    setNumPages(pdf.numPages);
-                    setHistory([[]]);
-                    setHIdx(0);
-                    setTbHistory([[]]);
-                    setTbIdx(0);
-                    setOps({ log: [], idx: 0 });
-                    setZoomFactor(1);
-                    zoomFactorRef.current = 1;
-                    setStatusMessage(t("status.loaded"));
-                })
-                .catch(() => setStatusMessage(t("status.loadFailed")));
-            return;
-        }
-
-        if (!pdfUrl) return;
-        setStatusMessage(t("status.loading"));
-        fetch(pdfUrl)
-            .then((r) => {
-                if (!r.ok) throw new Error();
-                return r.arrayBuffer();
-            })
-            .then(async (buf) => {
-                setPdfBytes(buf);
-                setFileName(pdfUrl.split("/").pop() || t("filename.default"));
-                const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf.slice(0)) }).promise;
-                setPdfDocument(pdf);
-                setNumPages(pdf.numPages);
-                setHistory([[]]);
-                setHIdx(0);
-                setTbHistory([[]]);
-                setTbIdx(0);
-                setOps({ log: [], idx: 0 });
-                setZoomFactor(1);
-                zoomFactorRef.current = 1;
-                setStatusMessage(t("status.loaded"));
-            })
-            .catch(() => setStatusMessage(t("status.loadFailed")));
+                .then((buf) => new Uint8Array(buf)),
+            pdfUrl.split("/").pop() || t("filename.default"),
+        );
     }, []);
 
     // ── commit helpers ────────────────────────────────────────────────
     // Use refs so callbacks never capture stale index values
     const hIdxRef = useRef(0);
     const tbIdxRef = useRef(0);
-    // Keep refs in sync
     useEffect(() => {
         hIdxRef.current = hIdx;
     }, [hIdx]);
@@ -758,42 +658,35 @@ export default function PdfEditor() {
         annotationsRef.current = annotations;
     }, [annotations]);
 
-    const commitAnnotations = useCallback((next: AnnotationPayload[]) => {
-        const idx = hIdxRef.current;
-        setHistory((prev) => [...prev.slice(0, idx + 1), next]);
-        hIdxRef.current = idx + 1;
-        setHIdx(idx + 1);
-        setOps((o) => ({ log: [...o.log.slice(0, o.idx), "a"], idx: o.idx + 1 }));
-    }, []);
+    // log=false lets a caller record one undo step for several commits (clear all)
+    const commitAnnotations = useCallback(
+        (next: AnnotationPayload[], log = true) => {
+            const idx = hIdxRef.current;
+            setHistory((prev) => [...prev.slice(0, idx + 1), next]);
+            hIdxRef.current = idx + 1;
+            setHIdx(idx + 1);
+            if (log) pushOp("a");
+            return true;
+        },
+        [pushOp],
+    );
 
-    const commitTextBoxes = useCallback((next: TextBox[]) => {
-        // Normalize all text boxes to current viewBox dimensions so they
-        // survive zoom changes without drifting.
-        const norm = next.map((tb) => {
-            const d = pageDimRef.current[tb.page];
-            if (d && (d.width !== tb.pageWidth || d.height !== tb.pageHeight)) {
-                const sx = d.width / tb.pageWidth;
-                const sy = d.height / tb.pageHeight;
-                return {
-                    ...tb,
-                    x: tb.x * sx,
-                    y: tb.y * sy,
-                    w: tb.w * sx,
-                    h: tb.h * sy,
-                    fontSize: tb.fontSize * Math.min(sx, sy),
-                    pageWidth: d.width,
-                    pageHeight: d.height,
-                };
-            }
-            return tb;
-        });
-        const idx = tbIdxRef.current;
-        setTbHistory((prev) => [...prev.slice(0, idx + 1), norm]);
-        tbIdxRef.current = idx + 1;
-        setTbIdx(idx + 1);
-        setOps((o) => ({ log: [...o.log.slice(0, o.idx), "t"], idx: o.idx + 1 }));
-        liveTbRef.current = norm;
-    }, []);
+    // Returns false (and records nothing) when `next` holds exactly the committed boxes
+    const commitTextBoxes = useCallback(
+        (next: TextBox[], log = true) => {
+            liveTbRef.current = next;
+            const cur = committedTbRef.current;
+            if (next.length === cur.length && next.every((b, i) => b === cur[i])) return false;
+            const idx = tbIdxRef.current;
+            setTbHistory((prev) => [...prev.slice(0, idx + 1), next]);
+            tbIdxRef.current = idx + 1;
+            setTbIdx(idx + 1);
+            committedTbRef.current = next;
+            if (log) pushOp("t");
+            return true;
+        },
+        [pushOp],
+    );
 
     // Commit the live boxes, dropping blank ones (except keepId) so stray empty boxes don't pile up
     const finishEditing = useCallback(
@@ -803,20 +696,42 @@ export default function PdfEditor() {
         [commitTextBoxes],
     );
 
+    const stopEditing = useCallback(() => {
+        finishEditing();
+        setSelectedId(null);
+        setEditingId(null);
+    }, [finishEditing]);
+
     // ── undo / redo ───────────────────────────────────────────────────
     const undo = useCallback(() => {
+        if (editingId) {
+            // Undo while typing throws away the uncommitted typing first
+            const dirty = liveTbRef.current !== committedTbRef.current;
+            liveTbRef.current = committedTbRef.current;
+            setSelectedId(null);
+            setEditingId(null);
+            if (dirty) return;
+        }
         if (ops.idx === 0) return;
-        if (ops.log[ops.idx - 1] === "a") setHIdx((i) => i - 1);
-        else setTbIdx((i) => i - 1);
+        const op = ops.log[ops.idx - 1];
+        if (op.includes("a")) setHIdx((i) => i - 1);
+        if (op.includes("t")) setTbIdx((i) => i - 1);
         setOps({ ...ops, idx: ops.idx - 1 });
-    }, [ops]);
+    }, [ops, editingId]);
 
     const redo = useCallback(() => {
+        if (editingId) {
+            setSelectedId(null);
+            setEditingId(null);
+            // Committing the typing is a new edit, which ends the redo branch
+            if (commitTextBoxes(liveTbRef.current.filter((tb) => tb.text.trim()))) return;
+        }
         if (ops.idx >= ops.log.length) return;
-        if (ops.log[ops.idx] === "a") setHIdx((i) => i + 1);
-        else setTbIdx((i) => i + 1);
+        const op = ops.log[ops.idx];
+        if (op.includes("a")) setHIdx((i) => i + 1);
+        if (op.includes("t")) setTbIdx((i) => i + 1);
         setOps({ ...ops, idx: ops.idx + 1 });
-    }, [ops]);
+    }, [ops, editingId, commitTextBoxes]);
 
     // ── keyboard ──────────────────────────────────────────────────────
     useEffect(() => {
@@ -825,11 +740,7 @@ export default function PdfEditor() {
             const mod = e.ctrlKey || e.metaKey;
             if (editingId) {
                 // don't steal keys while typing, except Escape which finishes editing
-                if (e.key === "Escape") {
-                    finishEditing();
-                    setSelectedId(null);
-                    setEditingId(null);
-                }
+                if (e.key === "Escape") stopEditing();
                 return;
             }
             if (mod) {
@@ -852,34 +763,31 @@ export default function PdfEditor() {
         };
         window.addEventListener("keydown", h);
         return () => window.removeEventListener("keydown", h);
-    }, [pdfDocument, undo, redo, selectedId, editingId, commitTextBoxes, finishEditing]);
+    }, [pdfDocument, undo, redo, selectedId, editingId, commitTextBoxes, stopEditing]);
 
     // ── global pointermove / pointerup for drag ───────────────────────
     useEffect(() => {
         const onMove = (e: PointerEvent) => {
             const ds = dragRef.current;
             if (!ds) return;
-            const zoom = zoomFactorRef.current;
-            const dx = (e.clientX - ds.startMouseX) / zoom;
-            const dy = (e.clientY - ds.startMouseY) / zoom;
+            const dx = ((e.clientX - ds.startMouseX) / zoomFactorRef.current) * ds.k;
+            const dy = ((e.clientY - ds.startMouseY) / zoomFactorRef.current) * ds.k;
+            const minW = MIN_W * ds.k,
+                minH = MIN_H * ds.k;
 
             liveTbRef.current = liveTbRef.current.map((tb) => {
                 if (tb.id !== ds.id) return tb;
-                if (ds.kind === "move") {
-                    return { ...tb, x: ds.origX + dx, y: ds.origY + dy };
-                }
-                // resize
+                if (!ds.handle) return { ...tb, x: ds.origX + dx, y: ds.origY + dy };
                 let { x, y, w, h } = tb;
-                const h_ = ds.handle!;
-                if (h_.includes("e")) w = Math.max(MIN_W, ds.origW + dx);
-                if (h_.includes("s")) h = Math.max(MIN_H, ds.origH + dy);
-                if (h_.includes("w")) {
+                if (ds.handle.includes("e")) w = Math.max(minW, ds.origW + dx);
+                if (ds.handle.includes("s")) h = Math.max(minH, ds.origH + dy);
+                if (ds.handle.includes("w")) {
                     x = ds.origX + dx;
-                    w = Math.max(MIN_W, ds.origW - dx);
+                    w = Math.max(minW, ds.origW - dx);
                 }
-                if (h_.includes("n")) {
+                if (ds.handle.includes("n")) {
                     y = ds.origY + dy;
-                    h = Math.max(MIN_H, ds.origH - dy);
+                    h = Math.max(minH, ds.origH - dy);
                 }
                 return { ...tb, x, y, w, h };
             });
@@ -889,7 +797,7 @@ export default function PdfEditor() {
         const onUp = () => {
             if (!dragRef.current) return;
             dragRef.current = null;
-            // Commit the live state as a new history entry
+            // Commit the live state as a new history entry (a click without movement records nothing)
             commitTextBoxes([...liveTbRef.current]);
         };
 
@@ -917,22 +825,19 @@ export default function PdfEditor() {
             // If currently editing a text box, clicking outside exits edit mode
             // without creating a new box.
             if (editingId) {
-                finishEditing();
-                setSelectedId(null);
-                setEditingId(null);
+                stopEditing();
                 return;
             }
-            // Create new text box. preventDefault stops the follow-up mousedown from
-            // stealing focus, so the new textarea keeps focus and typing starts at once.
+            // Create new text box (committed once editing finishes). preventDefault stops the follow-up
+            // mousedown from stealing focus, so the new textarea keeps focus and typing starts at once.
             e.preventDefault();
             const pt = getSvgCoords(e, page);
             const dim = pageDimRef.current[page] || { width: 600, height: 800, nativeWidth: 600, nativeHeight: 800 };
-            const toNative = (v: number, zoomed: number, native: number) => v * (native / zoomed);
             const nb: TextBox = {
                 id: uid(),
                 page,
-                x: toNative(pt.x, dim.width, dim.nativeWidth),
-                y: toNative(pt.y, dim.height, dim.nativeHeight),
+                x: pt.x * (dim.nativeWidth / dim.width),
+                y: pt.y * (dim.nativeHeight / dim.height),
                 w: 100,
                 h: Math.round(textFontSize * 1.45 + 3),
                 text: "",
@@ -941,8 +846,7 @@ export default function PdfEditor() {
                 pageWidth: dim.nativeWidth,
                 pageHeight: dim.nativeHeight,
             };
-            const next = [...liveTbRef.current, nb];
-            commitTextBoxes(next);
+            liveTbRef.current = [...liveTbRef.current, nb];
             setSelectedId(nb.id);
             setEditingId(nb.id);
             return;
@@ -1025,14 +929,13 @@ export default function PdfEditor() {
         // would corrupt hIdxRef and produce duplicate history entries).
         if (pts.length > 1) {
             const dim = pageDimRef.current[page] || { width: 600, height: 800 };
-            const d = pts.reduce((acc, p, i) => (i === 0 ? `M${p.x},${p.y}` : `${acc} L${p.x},${p.y}`), "");
             commitAnnotations([
                 ...annotationsRef.current,
                 {
                     page,
                     width: dim.width,
                     height: dim.height,
-                    d,
+                    d: toPathD(pts),
                     color,
                     strokeWidth,
                     opacity: tool === "highlighter" ? 0.4 : 1,
@@ -1042,74 +945,22 @@ export default function PdfEditor() {
     };
 
     // ── text box interaction ──────────────────────────────────────────
-    const handleBoxPointerDown = (e: React.PointerEvent<HTMLDivElement>, id: string) => {
+    // Move (no handle) or resize (handle) a box; pointermove/up are handled globally above
+    const handleDragStart = (e: React.PointerEvent<HTMLDivElement>, id: string, handle?: HandlePos) => {
         e.currentTarget.setPointerCapture(e.pointerId);
         const tb = liveTbRef.current.find((t) => t.id === id);
-        if (!tb) return;
-        // Normalize coordinates to current viewBox so drag delta stays correct
-        // after a zoom change.
-        const d = pageDimRef.current[tb.page];
-        const nx = d ? tb.x * (d.width / tb.pageWidth) : tb.x;
-        const ny = d ? tb.y * (d.height / tb.pageHeight) : tb.y;
-        const nw = d ? tb.w * (d.width / tb.pageWidth) : tb.w;
-        const nh = d ? tb.h * (d.height / tb.pageHeight) : tb.h;
-        const nFontSize = d ? tb.fontSize * Math.min(d.width / tb.pageWidth, d.height / tb.pageHeight) : tb.fontSize;
-        // Update liveTbRef so rendering during drag uses normalized values
-        const updated = {
-            ...tb,
-            x: nx,
-            y: ny,
-            w: nw,
-            h: nh,
-            fontSize: nFontSize,
-            pageWidth: d?.width ?? tb.pageWidth,
-            pageHeight: d?.height ?? tb.pageHeight,
-        };
-        liveTbRef.current = liveTbRef.current.map((t) => (t.id === id ? updated : t));
+        const d = tb && pageDimRef.current[tb.page];
+        if (!tb || !d) return;
         dragRef.current = {
-            kind: "move",
-            id,
-            startMouseX: e.clientX,
-            startMouseY: e.clientY,
-            origX: nx,
-            origY: ny,
-            origW: nw,
-            origH: nh,
-        };
-    };
-
-    const handleHandlePointerDown = (e: React.PointerEvent<HTMLDivElement>, id: string, handle: HandlePos) => {
-        e.stopPropagation();
-        e.currentTarget.setPointerCapture(e.pointerId);
-        const tb = liveTbRef.current.find((t) => t.id === id);
-        if (!tb) return;
-        const d = pageDimRef.current[tb.page];
-        const nx = d ? tb.x * (d.width / tb.pageWidth) : tb.x;
-        const ny = d ? tb.y * (d.height / tb.pageHeight) : tb.y;
-        const nw = d ? tb.w * (d.width / tb.pageWidth) : tb.w;
-        const nh = d ? tb.h * (d.height / tb.pageHeight) : tb.h;
-        const nFontSize = d ? tb.fontSize * Math.min(d.width / tb.pageWidth, d.height / tb.pageHeight) : tb.fontSize;
-        const updated = {
-            ...tb,
-            x: nx,
-            y: ny,
-            w: nw,
-            h: nh,
-            fontSize: nFontSize,
-            pageWidth: d?.width ?? tb.pageWidth,
-            pageHeight: d?.height ?? tb.pageHeight,
-        };
-        liveTbRef.current = liveTbRef.current.map((t) => (t.id === id ? updated : t));
-        dragRef.current = {
-            kind: "resize",
             id,
             handle,
             startMouseX: e.clientX,
             startMouseY: e.clientY,
-            origX: nx,
-            origY: ny,
-            origW: nw,
-            origH: nh,
+            origX: tb.x,
+            origY: tb.y,
+            origW: tb.w,
+            origH: tb.h,
+            k: tb.pageWidth / d.width,
         };
     };
 
@@ -1122,10 +973,7 @@ export default function PdfEditor() {
         const tb = liveTbRef.current.find((t) => t.id === id);
         if (!tb) return;
         // Sync toolbar to this box's settings
-        // Convert stored (possibly zoom-normalized) fontSize back to native space
-        const dim = pageDimRef.current[tb.page];
-        const nativeFontSize = dim ? tb.fontSize * (dim.nativeWidth / tb.pageWidth) : tb.fontSize;
-        setTextFontSize(Math.round(nativeFontSize));
+        setTextFontSize(Math.round(tb.fontSize));
         setTextColor(tb.color);
         // Selecting a box always means editing it: type, move and resize without mode switches
         setSelectedId(id);
@@ -1140,18 +988,9 @@ export default function PdfEditor() {
 
     // Toolbar edits apply to the selected box too (not only to new ones).
     // commit=false updates live (slider drag); commit=true also pushes undo history.
-    const updateSelectedBox = (patch: { color?: string; nativeFontSize?: number }, commit: boolean) => {
+    const updateSelectedBox = (patch: { color?: string; fontSize?: number }, commit: boolean) => {
         if (!selectedId) return;
-        liveTbRef.current = liveTbRef.current.map((tb) => {
-            if (tb.id !== selectedId) return tb;
-            const { nativeFontSize, ...rest } = patch;
-            const dim = pageDimRef.current[tb.page];
-            const fontSize =
-                nativeFontSize === undefined ? tb.fontSize
-                : dim ? nativeFontSize * (tb.pageWidth / dim.nativeWidth)
-                : nativeFontSize;
-            return { ...tb, ...rest, fontSize };
-        });
+        liveTbRef.current = liveTbRef.current.map((tb) => (tb.id === selectedId ? { ...tb, ...patch } : tb));
         if (commit) commitTextBoxes([...liveTbRef.current]);
         else forceRender((n) => n + 1);
     };
@@ -1173,23 +1012,15 @@ export default function PdfEditor() {
     const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
         // In draw mode the SVG handles everything — don't touch text box state
         if (isDrawMode || isEraser) return;
-        // Ignore clicks that landed on a text box element
-        if ((e.target as HTMLElement).closest(".tb")) return;
-        // Ignore clicks that landed on the SVG overlay or canvas (sheet internals)
-        if ((e.target as HTMLElement).closest(".sheet-overlay")) return;
-        // The text-tool click-catcher creates/finishes boxes itself; deselecting here would undo that
-        if ((e.target as HTMLElement).closest(".sheet-text-catcher")) return;
-        if ((e.target as HTMLElement).tagName === "CANVAS") return;
-        // Commit any in-progress text edit and deselect
-        if (editingId) {
-            finishEditing();
-        }
-        setSelectedId(null);
-        setEditingId(null);
+        // Ignore clicks on a text box, the SVG overlay, the canvas, or the text-tool click-catcher
+        // (which creates/finishes boxes itself; deselecting here would undo that)
+        if ((e.target as HTMLElement).closest(".tb, .sheet-overlay, .sheet-text-catcher, canvas")) return;
+        stopEditing();
     };
 
     // ── tool select ───────────────────────────────────────────────────
     const handleToolSelect = (t: "pen" | "highlighter" | "text" | "eraser") => {
+        if (editingId) stopEditing();
         if (tool === t) {
             setTool(null);
             return;
@@ -1204,233 +1035,102 @@ export default function PdfEditor() {
         }
     };
 
-    const handleSaveReturn = async () => {
-        if (!pdfBytes) return;
+    const handleClearAll = () => {
+        const a = annotations.length > 0 && commitAnnotations([], false);
+        const tb = commitTextBoxes([], false);
+        const op = `${a ? "a" : ""}${tb ? "t" : ""}` as Op | "";
+        if (op) pushOp(op);
+        setSelectedId(null);
+        setEditingId(null);
+    };
+
+    // ── export ────────────────────────────────────────────────────────
+    // Burns strokes and text boxes into a copy of the original PDF
+    const buildPdf = async () => {
+        const doc = await PDFDocument.load(pdfBytes!);
+        const pages = doc.getPages();
+        const font = await embedUnicodeFont(doc);
+
+        annotations.forEach((ann) => {
+            const pg = pages[ann.page - 1];
+            if (!pg) return;
+            const { width: pw, height: ph } = pg.getSize();
+            const scaleX = pw / ann.width;
+            const scaleY = ph / ann.height;
+            const transformedD = ann.d
+                .split(/(?=[ML])/)
+                .map((cmd) => {
+                    const ns = cmd.slice(1).split(",").map(Number);
+                    if (ns.length < 2 || isNaN(ns[0])) return "";
+                    return `${cmd[0]}${ns[0] * scaleX},${ns[1] * scaleY}`;
+                })
+                .filter(Boolean)
+                .join(" ");
+            pg.drawSvgPath(transformedD, {
+                x: 0,
+                y: ph,
+                borderColor: hexToRgb(ann.color),
+                borderWidth: ann.strokeWidth * scaleX,
+                opacity: ann.opacity,
+                borderOpacity: ann.opacity,
+            });
+        });
+
+        liveTbRef.current.forEach((tb) => {
+            if (!tb.text.trim()) return;
+            const pg = pages[tb.page - 1];
+            if (!pg) return;
+            const { width: pw, height: ph } = pg.getSize();
+            const sx = pw / tb.pageWidth,
+                sy = ph / tb.pageHeight;
+            const size = tb.fontSize * Math.min(sx, sy);
+            pg.drawText(tb.text, {
+                x: (tb.x + 1.5) * sx + 0.2 * size,
+                // first baseline: 1.5px box border + 0.1em padding + 0.965em (DejaVu baseline in a 1.25 line box); padding scales with font size like on screen
+                y: ph - (tb.y + 1.5) * sy - 1.065 * size,
+                size,
+                font,
+                color: hexToRgb(tb.color),
+                // pdf-lib counts the trailing space when deciding to wrap, so add its width back to match the browser
+                maxWidth: tb.w * sx - 3 * sx - 0.4 * size + font.widthOfTextAtSize(" ", size) + 0.5,
+                lineHeight: size * 1.25,
+            });
+        });
+
+        return doc.save();
+    };
+
+    // Inline mode: hand the edited PDF back to the host app (React Native WebView or an iframe shim of it)
+    const handleSave = async () => {
         setStatusMessage(t("status.saving"));
         try {
-            const doc = await PDFDocument.load(new Uint8Array(pdfBytes));
-            const pages = doc.getPages();
-            const font = await embedUnicodeFont(doc);
-
-            annotations.forEach((ann) => {
-                const pg = pages[ann.page - 1];
-                if (!pg) return;
-                const { width: pw, height: ph } = pg.getSize();
-                const scaleX = pw / ann.width;
-                const scaleY = ph / ann.height;
-                const transformedD = ann.d
-                    .split(/(?=[ML])/)
-                    .map((cmd) => {
-                        const t = cmd[0];
-                        const ns = cmd.slice(1).split(",").map(Number);
-                        if (ns.length < 2 || isNaN(ns[0])) return "";
-                        return `${t}${ns[0] * scaleX},${ns[1] * scaleY}`;
-                    })
-                    .filter(Boolean)
-                    .join(" ");
-                pg.drawSvgPath(transformedD, {
-                    x: 0,
-                    y: ph,
-                    borderColor: hexToRgb(ann.color),
-                    borderWidth: ann.strokeWidth * scaleX,
-                    opacity: ann.opacity,
-                    borderOpacity: ann.opacity,
-                });
-            });
-
-            liveTbRef.current.forEach((tb) => {
-                if (!tb.text.trim()) return;
-                const pg = pages[tb.page - 1];
-                if (!pg) return;
-                const { width: pw, height: ph } = pg.getSize();
-                const sx = pw / tb.pageWidth,
-                    sy = ph / tb.pageHeight;
-                pg.drawText(tb.text, {
-                    x: (tb.x + 1.5) * sx + 0.2 * tb.fontSize * Math.min(sx, sy),
-                    // first baseline: 1.5px box border + 0.1em padding + 0.965em (DejaVu baseline in a 1.25 line box); padding scales with font size like on screen
-                    y: ph - (tb.y + 1.5) * sy - 1.065 * tb.fontSize * Math.min(sx, sy),
-                    size: tb.fontSize * Math.min(sx, sy),
-                    font,
-                    color: hexToRgb(tb.color),
-                    // pdf-lib counts the trailing space when deciding to wrap, so add its width back to match the browser
-                    maxWidth: tb.w * sx - 3 * sx - 0.4 * tb.fontSize * Math.min(sx, sy) + font.widthOfTextAtSize(" ", tb.fontSize * Math.min(sx, sy)) + 0.5,
-                    lineHeight: tb.fontSize * Math.min(sx, sy) * 1.25,
-                });
-            });
-
-            const bytes = await doc.save();
-
-            // In inline mode, send edited PDF back via postMessage or browser callback
-            const win = window as any;
-            if (win.__INLINE_MODE__) {
-                let binary = "";
-                const chunk = 8192;
-                for (let i = 0; i < bytes.length; i += chunk) {
-                    binary += String.fromCharCode(...bytes.slice(i, i + chunk));
-                }
-                const base64 = btoa(binary);
-                if (window.ReactNativeWebView?.postMessage) {
-                    window.ReactNativeWebView.postMessage(
-                        JSON.stringify({ type: "SAVED", pdfBase64: base64, fileName }),
-                    );
-                }
-                // Browser mode: POST edited PDF to callback URL
-                if (win.__INLINE_CALLBACK_URL__) {
-                    try {
-                        const resp = await fetch(win.__INLINE_CALLBACK_URL__, {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({
-                                pdfBase64: base64,
-                                fileName,
-                                documentId: win.__INLINE_DOCUMENT_ID__,
-                            }),
-                        });
-                        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                    } catch (e) {
-                        console.error("Callback failed:", e);
-                        setStatusMessage(t("status.saveFailed"));
-                        return;
-                    }
-                }
-                setStatusMessage(t("status.saved"));
-                setTimeout(() => window.close(), 1500);
-                return;
+            const bytes = await buildPdf();
+            let binary = "";
+            for (let i = 0; i < bytes.length; i += 8192) {
+                binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
             }
-
-            const blob = new Blob([bytes as any], { type: "application/pdf" });
-            const fd = new FormData();
-            fd.append("file", blob, fileName);
-
-            const res = await fetch(`/sessions/${documentId}/save`, {
-                method: "POST",
-                body: fd,
-            });
-
-            if (!res.ok) {
-                setStatusMessage(t("status.saveFailed"));
-                return;
-            }
-
+            window.ReactNativeWebView?.postMessage(
+                JSON.stringify({ type: "SAVED", pdfBase64: btoa(binary), fileName }),
+            );
             setStatusMessage(t("status.saved"));
-
-            // Notify the opener window (opened via window.open from the app) so
-            // it can refresh the PDF, then close this tab.
-            if (window.opener && window.opener !== window) {
-                window.opener.postMessage({ type: "SAVED" }, "*");
-            }
-            if (window.ReactNativeWebView?.postMessage) {
-                window.ReactNativeWebView.postMessage(JSON.stringify({ type: "SAVED" }));
-            }
-
-            // Close the tab after a short delay (works for both window.open and
-            // standalone .exe).  If we're inside a React Native WebView it's a no-op.
-            setTimeout(() => {
-                window.close();
-            }, 1500);
+            setTimeout(() => window.close(), 1500);
         } catch (err) {
             console.error(err);
             setStatusMessage(t("status.saveFailedLong"));
         }
     };
 
-    const handleClearAll = () => {
-        if (!annotations.length && !textBoxes.length) return;
-        commitAnnotations([]);
-        commitTextBoxes([]);
-        setSelectedId(null);
-        setEditingId(null);
-    };
-
-    // ── export ────────────────────────────────────────────────────────
-    const hexToRgb = (hex: string) => {
-        const c = hex.replace("#", "");
-        const r = parseInt(c.slice(0, 2), 16) / 255;
-        const g = parseInt(c.slice(2, 4), 16) / 255;
-        const b = parseInt(c.slice(4, 6), 16) / 255;
-        return rgb(isNaN(r) ? 1 : r, isNaN(g) ? 0.317 : g, isNaN(b) ? 0 : b);
-    };
-
     const handleExport = async () => {
-        if (!pdfBytes) return;
         setStatusMessage(t("status.exporting"));
         try {
-            const doc = await PDFDocument.load(new Uint8Array(pdfBytes));
-            const pages = doc.getPages();
-            const font = await embedUnicodeFont(doc);
-
-            annotations.forEach((ann) => {
-                const pg = pages[ann.page - 1];
-                if (!pg) return;
-                const { width: pw, height: ph } = pg.getSize();
-                const scaleX = pw / ann.width;
-                const scaleY = ph / ann.height;
-                const transformedD = ann.d
-                    .split(/(?=[ML])/)
-                    .map((cmd) => {
-                        const t = cmd[0];
-                        const ns = cmd.slice(1).split(",").map(Number);
-                        if (ns.length < 2 || isNaN(ns[0])) return "";
-                        return `${t}${ns[0] * scaleX},${ns[1] * scaleY}`;
-                    })
-                    .filter(Boolean)
-                    .join(" ");
-                pg.drawSvgPath(transformedD, {
-                    x: 0,
-                    y: ph,
-                    borderColor: hexToRgb(ann.color),
-                    borderWidth: ann.strokeWidth * scaleX,
-                    opacity: ann.opacity,
-                    borderOpacity: ann.opacity,
-                });
-            });
-
-            liveTbRef.current.forEach((tb) => {
-                if (!tb.text.trim()) return;
-                const pg = pages[tb.page - 1];
-                if (!pg) return;
-                const { width: pw, height: ph } = pg.getSize();
-                const sx = pw / tb.pageWidth,
-                    sy = ph / tb.pageHeight;
-                pg.drawText(tb.text, {
-                    x: (tb.x + 1.5) * sx + 0.2 * tb.fontSize * Math.min(sx, sy),
-                    // first baseline: 1.5px box border + 0.1em padding + 0.965em (DejaVu baseline in a 1.25 line box); padding scales with font size like on screen
-                    y: ph - (tb.y + 1.5) * sy - 1.065 * tb.fontSize * Math.min(sx, sy),
-                    size: tb.fontSize * Math.min(sx, sy),
-                    font,
-                    color: hexToRgb(tb.color),
-                    // pdf-lib counts the trailing space when deciding to wrap, so add its width back to match the browser
-                    maxWidth: tb.w * sx - 3 * sx - 0.4 * tb.fontSize * Math.min(sx, sy) + font.widthOfTextAtSize(" ", tb.fontSize * Math.min(sx, sy)) + 0.5,
-                    lineHeight: tb.fontSize * Math.min(sx, sy) * 1.25,
-                });
-            });
-
-            const bytes = await doc.save();
-            const blob = new Blob([bytes as any], { type: "application/pdf" });
-            const url = URL.createObjectURL(blob);
+            const bytes = await buildPdf();
+            const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: "application/pdf" }));
             const a = document.createElement("a");
             a.href = url;
             a.download = `revised_${fileName}`;
-            document.body.appendChild(a);
             a.click();
-            document.body.removeChild(a);
             setTimeout(() => URL.revokeObjectURL(url), 250);
-
-            if (documentId) {
-                const fd = new FormData();
-                fd.append("file", blob, fileName);
-                fd.append("annotations", JSON.stringify(annotations));
-                const res = await fetch(`/files/${documentId}/revise`, {
-                    method: "POST",
-                    body: fd,
-                });
-                setStatusMessage(res.ok ? t("status.changesSaved") : t("status.saveFailed"));
-                if (res.ok && window.ReactNativeWebView?.postMessage) {
-                    window.ReactNativeWebView.postMessage(JSON.stringify({ type: "SAVED" }));
-                }
-            } else {
-                setStatusMessage(t("status.exported"));
-            }
+            setStatusMessage(t("status.exported"));
         } catch (err) {
             console.error(err);
             setStatusMessage(t("status.exportFailed"));
@@ -1438,10 +1138,7 @@ export default function PdfEditor() {
     };
 
     const hasDoc = Boolean(pdfBytes && pdfDocument);
-    const currentPathD = useMemo(
-        () => currentPoints.reduce((acc, p, i) => (i === 0 ? `M${p.x},${p.y}` : `${acc} L${p.x},${p.y}`), ""),
-        [currentPoints],
-    );
+    const currentPathD = toPathD(currentPoints);
 
     // Use liveTbRef for rendering so drag feels instant
     const renderBoxes = dragRef.current || editingId ? liveTbRef.current : textBoxes;
@@ -1536,19 +1233,19 @@ export default function PdfEditor() {
                                 </div>
 
                                 <div className="icon-cluster">
-                                    <button type="button" onClick={zoomOut} className="icon-btn">
+                                    <button type="button" onClick={() => zoomBy(-0.15)} className="icon-btn">
                                         <ZoomOut size={17} />
                                     </button>
                                     <button type="button" onClick={toggleFit} className="zoom-label">
                                         {zoomFactor === 1 ? t("toolbar.fit") : `${Math.round(getEffectiveZoom() * 100)}%`}
                                     </button>
-                                    <button type="button" onClick={zoomIn} className="icon-btn">
+                                    <button type="button" onClick={() => zoomBy(0.15)} className="icon-btn">
                                         <ZoomIn size={17} />
                                     </button>
                                 </div>
 
-                                {returnUrl ?
-                                    <button type="button" onClick={handleSaveReturn} className="btn btn-primary">
+                                {inline ?
+                                    <button type="button" onClick={handleSave} className="btn btn-primary">
                                         <Download size={16} />
                                         <span className="btn-label">{t("toolbar.saveReturn")}</span>
                                     </button>
@@ -1565,7 +1262,7 @@ export default function PdfEditor() {
                 {hasDoc && isDrawMode && (
                     <div className="config-bar">
                         <div className="config-item">
-                            <span className="config-label">Color</span>
+                            <span className="config-label">{t("config.color")}</span>
                             <div className="swatches">
                                 {COLOR_PRESETS.map((c) => (
                                     <button
@@ -1645,7 +1342,7 @@ export default function PdfEditor() {
                                 value={textFontSize}
                                 onChange={(e) => {
                                     setTextFontSize(Number(e.target.value));
-                                    updateSelectedBox({ nativeFontSize: Number(e.target.value) }, false);
+                                    updateSelectedBox({ fontSize: Number(e.target.value) }, false);
                                 }}
                                 onPointerUp={() => selectedId && commitTextBoxes([...liveTbRef.current])}
                                 onKeyUp={() => selectedId && commitTextBoxes([...liveTbRef.current])}
@@ -1686,10 +1383,10 @@ export default function PdfEditor() {
                 :   <div ref={pagesWrapRef} style={{ display: "inline-flex", flexDirection: "column" }}>
                         {Array.from({ length: numPages }, (_, i) => i + 1).map((pageNum) => (
                             <PdfPage
-                                key={`${pageNum}-${Math.round(sizing.targetWidth)}`}
+                                key={`${pageNum}-${targetWidth}`}
                                 pageNum={pageNum}
                                 pdfDocument={pdfDocument!}
-                                sizing={sizing}
+                                targetWidth={targetWidth}
                                 isDrawMode={isDrawMode || isEraser}
                                 isTextMode={isTextMode}
                                 annotations={annotations}
@@ -1705,8 +1402,7 @@ export default function PdfEditor() {
                                 onDimensionsUpdate={(p, w, h, nw, nh) => {
                                     pageDimRef.current[p] = { width: w, height: h, nativeWidth: nw, nativeHeight: nh };
                                 }}
-                                onBoxPointerDown={handleBoxPointerDown}
-                                onHandlePointerDown={handleHandlePointerDown}
+                                onDragStart={handleDragStart}
                                 onBoxClick={handleBoxClick}
                                 onTextChange={handleTextChange}
                                 onBoxDelete={handleBoxDelete}
@@ -1754,8 +1450,6 @@ const STYLES = `
     border-radius:9px; border:1px solid transparent; font-size:13px; font-weight:600;
     cursor:pointer; transition:background .15s,border-color .15s,transform .05s; white-space:nowrap; }
 .btn:active { transform:scale(.97); }
-.btn-ghost { background:var(--surface); border-color:var(--border); color:var(--text); }
-.btn-ghost:hover { background:#f7f7f9; }
 .btn-primary { background:var(--accent); color:#fff; }
 .btn-primary:hover { background:#e0440f; }
 .seg-group { display:flex; background:#eeeef2; border-radius:10px; padding:3px; gap:2px; }
@@ -1807,7 +1501,6 @@ const STYLES = `
     border:1px solid var(--border); color:var(--accent); margin-bottom:14px; }
 .empty-title { font-size:15px; font-weight:700; color:var(--text); margin:0 0 6px; }
 .empty-copy { font-size:13px; line-height:1.5; margin:0; }
-.empty-copy code { background:#e9e9ed; padding:1px 5px; border-radius:4px; font-size:12px; }
 
 .sheet { position:relative; background:var(--surface); border-radius:var(--radius);
     border:1px solid var(--border); box-shadow:0 12px 28px rgba(16,17,22,.08);

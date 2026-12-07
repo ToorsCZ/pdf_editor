@@ -2,103 +2,44 @@
     "version": "2.0.0",
     "tasks": [
         {
-            "label": "build: frontend",
-            "type": "shell",
-            "command": "npx vite build",
-            "options": {
-                "cwd": "${workspaceFolder}/frontend"
-            },
+            "label": "build: html",
+            "type": "npm",
+            "script": "build",
+            "path": "frontend",
             "group": "build",
             "problemMatcher": []
         },
         {
-            "label": "build: frontend (lib)",
-            "type": "shell",
-            "command": "npx vite build --config vite.lib.config.ts",
-            "options": {
-                "cwd": "${workspaceFolder}/frontend"
-            },
+            "label": "build: lib",
+            "type": "npm",
+            "script": "build:lib",
+            "path": "frontend",
             "group": "build",
             "problemMatcher": []
         },
         {
-            "label": "build: backend (tsc)",
-            "type": "shell",
-            "command": "npx tsc",
-            "options": {
-                "cwd": "${workspaceFolder}/backend"
-            },
-            "group": "build",
-            "problemMatcher": []
-        },
-        {
-            "label": "package: exe",
-            "type": "process",
-            "command": "node",
-            "args": ["node_modules/@yao-pkg/pkg/lib-es5/bin.js", "dist/server.js", "--output", "pdf-editor.exe"],
-            "options": {
-                "cwd": "${workspaceFolder}/backend"
-            },
-            "group": "build",
-            "problemMatcher": []
-        },
-        {
-            "label": "full build (frontend + tsc + exe)",
-            "dependsOn": ["build: frontend", "build: backend (tsc)", "package: exe"],
-            "dependsOrder": "sequence",
-            "group": {
-                "kind": "build",
-                "isDefault": true
-            },
-            "problemMatcher": []
-        },
-        {
-            "label": "dev: backend",
-            "type": "shell",
-            "command": "npx ts-node-dev --respawn --transpile-only server.ts",
-            "options": {
-                "cwd": "${workspaceFolder}/backend"
-            },
+            "label": "dev",
+            "type": "npm",
+            "script": "dev",
+            "path": "frontend",
             "isBackground": true,
-            "problemMatcher": []
-        },
-        {
-            "label": "dev: frontend",
-            "type": "shell",
-            "command": "npx vite",
-            "options": {
-                "cwd": "${workspaceFolder}/frontend"
-            },
-            "isBackground": true,
-            "problemMatcher": []
-        },
-        {
-            "label": "clean: build artifacts",
-            "type": "shell",
-            "command": "if exist public rmdir /s /q public & if exist dist rmdir /s /q dist & if exist pdf-editor.exe del /q pdf-editor.exe",
-            "options": {
-                "cwd": "${workspaceFolder}/backend"
-            },
             "problemMatcher": []
         },
         {
             "label": "deploy: to consumers",
             "type": "shell",
-            "command": "Copy-Item \"backend/public/index.html\" \"../paperless/paperless_mobile/assets/editor/index.html\" && Copy-Item \"backend/public/index.html\" \"../paperless/paperless_mobile/public/editor/index.html\" && Copy-Item \"backend/public/index.html\" \"../orderdesk/static/editor.html\"",
+            "command": "Copy-Item frontend/dist/index.html ../paperless/paperless_mobile/assets/editor/index.html; Copy-Item frontend/dist/index.html ../paperless/paperless_mobile/public/editor/index.html; Copy-Item frontend/dist/index.html ../orderdesk/static/editor.html",
             "options": {
-                "cwd": "${workspaceFolder}"
+                "cwd": "${workspaceFolder}",
+                "shell": { "executable": "powershell.exe", "args": ["-NoProfile", "-Command"] }
             },
-            "group": "build",
             "problemMatcher": []
         },
         {
             "label": "build + deploy",
-            "dependsOn": ["build: frontend", "deploy: to consumers"],
+            "dependsOn": ["build: html", "deploy: to consumers"],
             "dependsOrder": "sequence",
-            "group": {
-                "kind": "build",
-                "isDefault": true
-            },
+            "group": { "kind": "build", "isDefault": true },
             "problemMatcher": []
         }
     ]

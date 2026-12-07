@@ -5,15 +5,15 @@
     "type": "module",
     "main": "./frontend/dist-lib/pdf-editor.js",
     "module": "./frontend/dist-lib/pdf-editor.js",
-    "types": "./frontend/dist-lib/pdf-editor.d.ts",
+    "types": "./frontend/dist-lib/index.d.ts",
     "dependencies": {
-        "lucide-react": "^0.383.0",
+        "lucide-react": "^1.88.0",
         "pdf-lib": "^1.17.1",
-        "pdfjs-dist": "^4.3.136"
+        "pdfjs-dist": "6.5.438"
     },
     "peerDependencies": {
-        "react": "^18.3.1",
-        "react-dom": "^18.3.1"
+        "react": "^18.3.1 || ^19.0.0",
+        "react-dom": "^18.3.1 || ^19.0.0"
     },
     "scripts": {
         "build:lib": "cd frontend && npm run build:lib"

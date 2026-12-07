@@ -1,6 +1,6 @@
 # pdf-editor
 
-A React PDF annotation/editor component (draw, highlight, text boxes, download).
+A React PDF annotation/editor component (draw, highlight, text boxes, export). Frontend only — there is no server.
 Two ways to consume it:
 
 1. **As an npm package**, installed straight from this GitHub repo — import `PdfEditor` into any React app.
@@ -16,7 +16,7 @@ Install directly from GitHub (no npm registry publish needed):
 npm install github:bourama1/pdf_editor
 ```
 
-`react` and `react-dom` (^18.3) are peer dependencies — install them in the
+`react` and `react-dom` (^18.3 or ^19) are peer dependencies — install them in the
 consuming app if not already present. Everything else (`pdf-lib`,
 `pdfjs-dist`, `lucide-react`) installs automatically.
 
@@ -28,8 +28,8 @@ function App() {
 }
 ```
 
-The component takes no props today — it's a fully self-contained editor
-(file picker, canvas, toolbar included). The bundle is a single ESM file
+The component takes no props today. It loads its PDF from `?pdfUrl=<url>` or from
+the inline globals below; there is no file picker. The bundle is a single ESM file
 (~1.6 MB gzipped) with the PDF.js worker and a Unicode font (DejaVu Sans)
 inlined, so there's no separate asset to configure or serve.
 
@@ -62,21 +62,33 @@ git add frontend/dist-lib
 git commit -m "..."
 ```
 
-Or use the **"build: frontend (lib)"** task in `.vscode/tasks.json`.
+Or use the **"build: lib"** task in `.vscode/tasks.json`.
 
 ## 2. Use as a single HTML file
 
-This is the original distribution path, unchanged:
-
-- **"build: frontend"** task (or `npm run build` in `frontend/`) → produces
-  `backend/public/index.html`, a single file with everything inlined.
+- **"build: html"** task (or `npm run build` in `frontend/`) → produces
+  `frontend/dist/index.html`, a single file with everything inlined.
 - **"deploy: to consumers"** task copies that file into the sibling
-  `paperless` and `orderdesk` projects.
-- **"full build (frontend + tsc + exe)"** additionally packages the backend
-  into a standalone `.exe` (via `pkg`), for the server-based standalone use case.
+  `paperless` and `orderdesk` projects (**"build + deploy"** does both).
+
+### Inline mode (how hosts pass the PDF in and get it back)
+
+Inject a script before `</head>`:
+
+```js
+window.__INLINE_MODE__ = true;
+window.__INLINE_PDF_DATA__ = "<base64 PDF>"; // may also be set later, after load
+window.__INLINE_FILE_NAME__ = "document.pdf";
+```
+
+The toolbar then shows **Uložit a vrátit**, which posts
+`{ type: "SAVED", pdfBase64, fileName }` (as a JSON string) to
+`window.ReactNativeWebView.postMessage`. In a browser iframe, shim that object to
+forward to `window.parent.postMessage`.
 
 ## Local development
 
-- **"dev: frontend"** / **"dev: backend"** tasks run the dev servers
-  (`vite` on :5173, proxying `/upload`, `/sessions`, `/files`, `/queue` to
-  the backend on :3000).
+- **"dev"** task (`npm run dev` in `frontend/`) runs Vite; open
+  `http://localhost:5173/?pdfUrl=<url of a PDF>`.
+- `node scripts/verify-unicode-font.mjs` (in `frontend/`) checks that Czech
+  diacritics survive export.

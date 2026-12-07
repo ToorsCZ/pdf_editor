@@ -23,21 +23,17 @@
     "badge.selected": "Vybráno",
     "badge.clickToAdd": "Klikněte na stránku pro přidání textu",
     "empty.title": "Zatím není otevřeno žádné PDF",
-    "empty.copy": "Otevřete soubor výše nebo načtěte pomocí parametru ?pdfUrl=.",
+    "empty.copy": "Předejte PDF parametrem ?pdfUrl= nebo z hostitelské aplikace.",
     "page.label": "Stránka {pageNum}",
     "textbox.placeholder": "Psát zde…",
     "filename.default": "dokument.pdf",
     "status.loading": "Načítání dokumentu…",
     "status.loaded": "Dokument načten.",
     "status.loadFailed": "Dokument se nepodařilo načíst.",
-    "status.loadDataFailed": "PDF data se nepodařilo načíst.",
     "status.saving": "Ukládání…",
-    "status.saveFailed": "Ukládání selhalo.",
     "status.saveFailedLong": "Ukládání selhalo. Zkuste to prosím znovu.",
     "status.saved": "Uloženo.",
     "status.exporting": "Exportování PDF…",
-    "status.changesSaved": "Změny uloženy.",
     "status.exported": "Dokument exportován.",
-    "status.exportFailed": "Export selhal. Zkuste to prosím znovu.",
-    "htmlTitle": "Editor PDF Studio"
+    "status.exportFailed": "Export selhal. Zkuste to prosím znovu."
 }
